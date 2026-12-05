@@ -1,6 +1,6 @@
 # Building the engine from the published source (for the repository README)
 
-Needs: macFUSE installed (provides libfuse and the headers), Xcode command line tools, autoconf/automake/libtool/gettext (Homebrew).
+Needs: macFUSE installed from https://macfuse.github.io (provides libfuse and the headers), Xcode command line tools, autoconf/automake/libtool/gettext (Homebrew, https://brew.sh).
 
 ```
 tar xzf ntfs-3g-2026.9.28-patched-tree-v2.4.tgz
