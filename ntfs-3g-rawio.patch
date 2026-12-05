@@ -1,0 +1,795 @@
+--- libntfs-3g/unix_io.c.orig	2026-11-22 12:46:12
++++ libntfs-3g/unix_io.c	2026-11-22 16:24:29
+@@ -65,7 +65,634 @@
+ #include "misc.h"
+ 
+ #define DEV_FD(dev)	(*(int *)dev->d_private)
++
++#if defined(__APPLE__) || defined(__DARWIN__)
++#include <sys/disk.h>
++#include <pthread.h>
++#include <time.h>
++/*
++ * NTFS Manager patch: fast I/O on macOS raw (character) disk devices.
++ *
++ * Through /dev/diskN the kernel buffer cache splits every transfer into
++ * small (16 KiB) requests, which caps a USB hard drive at ~20 MB/s.
++ * /dev/rdiskN passes large requests straight to the drive, but has no
++ * cache at all and only accepts block-aligned offsets and lengths.
++ *
++ * So, on a raw device:
++ *  - large transfers (>= RC_DIRECT_MIN) go straight to the drive;
++ *  - small ones (NTFS metadata: MFT records, bitmaps, index blocks) go
++ *    through a small 4 KiB-block write-back cache. Dirty blocks are
++ *    written back sorted and merged into large runs, at most RC_FLUSH_SEC
++ *    after they were dirtied, on fsync, and on unmount;
++ *  - everything is serialised by one mutex, so the cache and the direct
++ *    path always agree.
++ */
++#define RC_BLK		4096
++#define RC_DIRECT_MIN	(64 * 1024)
++#define RC_MAX_BLOCKS	16384		/* 64 MiB of cache */
++#define RC_MAX_DIRTY	8192		/* write back at 32 MiB dirty */
++#define RC_RUN_MAX	(1024 * 1024)	/* largest merged write-back */
++#define RC_HASH_BITS	15
++#define RC_FLUSH_SEC	1
++
++struct rc_blk {
++	s64 no;
++	int dirty;
++	struct rc_blk *hnext;
++	struct rc_blk *prev, *next;	/* LRU list, head = most recent */
++	char *data;
++};
++
++struct unix_io_priv {
++	int fd;
++	u32 bsize;		/* 0: not a raw device, plain pread/pwrite */
++	s64 pos;		/* position for read()/write() emulation */
++	s64 nblocks;		/* blocks [0, nblocks) may be cached */
++	struct rc_blk *hash[1 << RC_HASH_BITS];
++	struct rc_blk *lru_head, *lru_tail;
++	long count, ndirty;
++	time_t dirty_since;
++	pthread_mutex_t lock;
++	pthread_cond_t cond;
++	pthread_t flusher;
++	int stop, have_thread, have_lock, want_thread;
++};
++#define DEV_PRIV(dev)	((struct unix_io_priv *)dev->d_private)
++
++/* Block-aligned I/O straight to the device (no cache). */
++static s64 raw_pread(struct unix_io_priv *p, void *buf, s64 count, s64 offset)
++{
++	u32 bs = p->bsize;
++	s64 start, end, len, got;
++	char *tmp;
++
++	if (!bs || (!(offset % bs) && !(count % bs)))
++		return pread(p->fd, buf, count, offset);
++	start = offset - (offset % bs);
++	end = offset + count;
++	if (end % bs)
++		end += bs - (end % bs);
++	len = end - start;
++	if (posix_memalign((void **)&tmp, 4096, len)) {
++		errno = ENOMEM;
++		return -1;
++	}
++	got = pread(p->fd, tmp, len, start);
++	if (got < 0) {
++		free(tmp);
++		return -1;
++	}
++	got -= offset - start;
++	if (got > count)
++		got = count;
++	if (got < 0)
++		got = 0;
++	memcpy(buf, tmp + (offset - start), got);
++	free(tmp);
++	return got;
++}
++
++static s64 raw_pwrite(struct unix_io_priv *p, const void *buf, s64 count,
++		s64 offset)
++{
++	u32 bs = p->bsize;
++	s64 start, end, len, r;
++	char *tmp;
++
++	if (!bs || (!(offset % bs) && !(count % bs)))
++		return pwrite(p->fd, buf, count, offset);
++	start = offset - (offset % bs);
++	end = offset + count;
++	if (end % bs)
++		end += bs - (end % bs);
++	len = end - start;
++	if (posix_memalign((void **)&tmp, 4096, len)) {
++		errno = ENOMEM;
++		return -1;
++	}
++	errno = 0;
++	/* fetch the partially overwritten first and last blocks */
++	if (offset != start && pread(p->fd, tmp, bs, start) != (ssize_t)bs)
++		goto fail;
++	if ((offset + count) != end) {
++		if ((end - bs) != start || offset == start) {
++			if (pread(p->fd, tmp + len - bs, bs, end - bs)
++					!= (ssize_t)bs)
++				goto fail;
++		}
++	}
++	memcpy(tmp + (offset - start), buf, count);
++	r = pwrite(p->fd, tmp, len, start);
++	free(tmp);
++	if (r != len) {
++		if (r >= 0)
++			errno = EIO;
++		return -1;
++	}
++	return count;
++fail:
++	free(tmp);
++	if (!errno)
++		errno = EIO;
++	return -1;
++}
++
++static unsigned rc_hash(s64 no)
++{
++	return (unsigned)(((u64)no * 0x9E3779B97F4A7C15ULL)
++			>> (64 - RC_HASH_BITS));
++}
++
++static struct rc_blk *rc_find(struct unix_io_priv *p, s64 no)
++{
++	struct rc_blk *b;
++
++	for (b = p->hash[rc_hash(no)]; b; b = b->hnext)
++		if (b->no == no)
++			return b;
++	return NULL;
++}
++
++static void rc_lru_unlink(struct unix_io_priv *p, struct rc_blk *b)
++{
++	if (b->prev)
++		b->prev->next = b->next;
++	else
++		p->lru_head = b->next;
++	if (b->next)
++		b->next->prev = b->prev;
++	else
++		p->lru_tail = b->prev;
++	b->prev = b->next = NULL;
++}
++
++static void rc_lru_push(struct unix_io_priv *p, struct rc_blk *b)
++{
++	b->prev = NULL;
++	b->next = p->lru_head;
++	if (p->lru_head)
++		p->lru_head->prev = b;
++	p->lru_head = b;
++	if (!p->lru_tail)
++		p->lru_tail = b;
++}
++
++static void rc_touch(struct unix_io_priv *p, struct rc_blk *b)
++{
++	if (p->lru_head != b) {
++		rc_lru_unlink(p, b);
++		rc_lru_push(p, b);
++	}
++}
++
++static void rc_set_dirty(struct unix_io_priv *p, struct rc_blk *b)
++{
++	if (!b->dirty) {
++		b->dirty = 1;
++		if (!p->ndirty++)
++			p->dirty_since = time(NULL);
++	}
++}
++
++static void rc_set_clean(struct unix_io_priv *p, struct rc_blk *b)
++{
++	if (b->dirty) {
++		b->dirty = 0;
++		if (!--p->ndirty)
++			p->dirty_since = 0;
++	}
++}
++
++static void rc_remove(struct unix_io_priv *p, struct rc_blk *b)
++{
++	struct rc_blk **pp = &p->hash[rc_hash(b->no)];
++
++	while (*pp && *pp != b)
++		pp = &(*pp)->hnext;
++	if (*pp)
++		*pp = b->hnext;
++	rc_lru_unlink(p, b);
++	rc_set_clean(p, b);
++	p->count--;
++	free(b->data);
++	free(b);
++}
++
++static int rc_cmp(const void *a, const void *b)
++{
++	s64 x = (*(struct rc_blk * const *)a)->no;
++	s64 y = (*(struct rc_blk * const *)b)->no;
++
++	return x < y ? -1 : x > y;
++}
++
++/* Write back all dirty blocks, sorted and merged into large runs. */
++static int rc_flush(struct unix_io_priv *p)
++{
++	struct rc_blk **v, *b;
++	long n = 0, i, j, k, m;
++	char *buf;
++	ssize_t r;
++	int ret = 0;
++
++	if (!p->ndirty)
++		return 0;
++	v = malloc(p->ndirty * sizeof(*v));
++	if (posix_memalign((void **)&buf, 4096, RC_RUN_MAX))
++		buf = NULL;
++	if (!v || !buf) {
++		free(v);
++		free(buf);
++		errno = ENOMEM;
++		return -1;
++	}
++	for (b = p->lru_head; b; b = b->next)
++		if (b->dirty)
++			v[n++] = b;
++	qsort(v, n, sizeof(*v), rc_cmp);
++	for (i = 0; i < n; i = j) {
++		for (j = i, k = 0; j < n && k < RC_RUN_MAX / RC_BLK
++				&& (j == i || v[j]->no == v[j - 1]->no + 1);
++				j++, k++)
++			memcpy(buf + k * RC_BLK, v[j]->data, RC_BLK);
++		r = pwrite(p->fd, buf, k * RC_BLK, v[i]->no * RC_BLK);
++		if (r != k * RC_BLK) {
++			if (r >= 0)
++				errno = EIO;
++			ret = -1;
++			break;
++		}
++		for (m = i; m < j; m++)
++			rc_set_clean(p, v[m]);
++	}
++	free(v);
++	free(buf);
++	return ret;
++}
++
++static int rc_make_room(struct unix_io_priv *p)
++{
++	while (p->count >= RC_MAX_BLOCKS) {
++		struct rc_blk *b = p->lru_tail;
++
++		while (b && b->dirty)
++			b = b->prev;
++		if (!b) {
++			if (rc_flush(p))
++				return -1;
++			continue;
++		}
++		rc_remove(p, b);
++	}
++	return 0;
++}
++
++static struct rc_blk *rc_insert(struct unix_io_priv *p, s64 no)
++{
++	struct rc_blk *b;
++	unsigned h;
++
++	if (rc_make_room(p))
++		return NULL;
++	b = calloc(1, sizeof(*b));
++	if (!b || posix_memalign((void **)&b->data, 4096, RC_BLK)) {
++		free(b);
++		errno = ENOMEM;
++		return NULL;
++	}
++	b->no = no;
++	h = rc_hash(no);
++	b->hnext = p->hash[h];
++	p->hash[h] = b;
++	rc_lru_push(p, b);
++	p->count++;
++	return b;
++}
++
++/* Drop every cached block, after writing back the dirty ones. */
++static int rc_drop_all(struct unix_io_priv *p)
++{
++	int ret = rc_flush(p);
++
++	while (p->lru_head)
++		rc_remove(p, p->lru_head);
++	return ret;
++}
++
++/* Make blocks [first, last] present in the cache, reading missing runs. */
++static int rc_fill(struct unix_io_priv *p, s64 first, s64 last)
++{
++	s64 no, end, n, k;
++	ssize_t r;
++	char *tmp;
++
++	for (no = first; no <= last; no++) {
++		if (rc_find(p, no))
++			continue;
++		end = no;
++		while (end < last && !rc_find(p, end + 1)
++				&& end - no + 1 < RC_RUN_MAX / RC_BLK)
++			end++;
++		n = end - no + 1;
++		if (posix_memalign((void **)&tmp, 4096, n * RC_BLK)) {
++			errno = ENOMEM;
++			return -1;
++		}
++		r = pread(p->fd, tmp, n * RC_BLK, no * RC_BLK);
++		if (r != n * RC_BLK) {
++			free(tmp);
++			if (r >= 0)
++				errno = EIO;
++			return -1;
++		}
++		for (k = 0; k < n; k++) {
++			struct rc_blk *b = rc_insert(p, no + k);
++
++			if (!b) {
++				free(tmp);
++				return -1;
++			}
++			memcpy(b->data, tmp + k * RC_BLK, RC_BLK);
++		}
++		free(tmp);
++		no = end;
++	}
++	return 0;
++}
++
++static s64 rc_pread(struct unix_io_priv *p, char *buf, s64 count, s64 off)
++{
++	s64 first, last, no, r;
++
++	if (count <= 0)
++		return 0;
++	first = off / RC_BLK;
++	last = (off + count - 1) / RC_BLK;
++	if (last >= p->nblocks || count >= RC_DIRECT_MIN) {
++		/* straight from the drive, then overlay unwritten changes */
++		r = raw_pread(p, buf, count, off);
++		if (r <= 0 || !p->ndirty)
++			return r;
++		last = (off + r - 1) / RC_BLK;
++		for (no = first; no <= last && no < p->nblocks; no++) {
++			struct rc_blk *b = rc_find(p, no);
++			s64 bs, be;
++
++			if (!b || !b->dirty)
++				continue;
++			bs = no == first ? off % RC_BLK : 0;
++			be = no == last ? (off + r - 1) % RC_BLK + 1 : RC_BLK;
++			memcpy(buf + no * RC_BLK + bs - off, b->data + bs,
++					be - bs);
++		}
++		return r;
++	}
++	if (rc_fill(p, first, last))
++		return -1;
++	for (no = first; no <= last; no++) {
++		struct rc_blk *b = rc_find(p, no);
++		s64 bs = no == first ? off % RC_BLK : 0;
++		s64 be = no == last ? (off + count - 1) % RC_BLK + 1 : RC_BLK;
++
++		memcpy(buf + no * RC_BLK + bs - off, b->data + bs, be - bs);
++		rc_touch(p, b);
++	}
++	return count;
++}
++
++/* Write into the cache; the range must lie within [0, nblocks). */
++static s64 rc_write_cached(struct unix_io_priv *p, const char *buf, s64 count,
++		s64 off)
++{
++	s64 first = off / RC_BLK, last = (off + count - 1) / RC_BLK, no;
++
++	for (no = first; no <= last; no++) {
++		struct rc_blk *b = rc_find(p, no);
++		s64 bs = no == first ? off % RC_BLK : 0;
++		s64 be = no == last ? (off + count - 1) % RC_BLK + 1 : RC_BLK;
++
++		if (!b) {
++			if (bs == 0 && be == RC_BLK)
++				b = rc_insert(p, no);	/* fully overwritten */
++			else if (!rc_fill(p, no, no))
++				b = rc_find(p, no);
++			if (!b)
++				return -1;
++		}
++		memcpy(b->data + bs, buf + no * RC_BLK + bs - off, be - bs);
++		rc_set_dirty(p, b);
++		rc_touch(p, b);
++	}
++	if (p->ndirty >= RC_MAX_DIRTY && rc_flush(p))
++		return -1;
++	return count;
++}
++
++static s64 rc_pwrite(struct unix_io_priv *p, const char *buf, s64 count,
++		s64 off)
++{
++	s64 first, last, head, tail, mfirst, mlast, no, r;
++
++	if (count <= 0)
++		return 0;
++	first = off / RC_BLK;
++	last = (off + count - 1) / RC_BLK;
++	if (last >= p->nblocks) {
++		/* end of the device (backup boot sector): write through */
++		if (rc_drop_all(p))
++			return -1;
++		return raw_pwrite(p, buf, count, off);
++	}
++	if (count < RC_DIRECT_MIN)
++		return rc_write_cached(p, buf, count, off);
++
++	/* large: partial edge blocks via the cache, the rest direct */
++	head = off % RC_BLK ? RC_BLK - off % RC_BLK : 0;
++	tail = (off + count) % RC_BLK;
++	if (head && rc_write_cached(p, buf, head, off) < 0)
++		return -1;
++	if (tail && rc_write_cached(p, buf + count - tail, tail,
++			off + count - tail) < 0)
++		return -1;
++	mfirst = (off + head) / RC_BLK;
++	mlast = (off + count - tail) / RC_BLK - 1;
++	if (mlast < mfirst)
++		return count;
++	for (no = mfirst; no <= mlast; no++) {
++		struct rc_blk *b = rc_find(p, no);
++
++		if (b) {	/* keep the cached copy current, now clean */
++			memcpy(b->data, buf + no * RC_BLK - off, RC_BLK);
++			rc_set_clean(p, b);
++		}
++	}
++	r = pwrite(p->fd, buf + mfirst * RC_BLK - off,
++			(mlast - mfirst + 1) * RC_BLK, mfirst * RC_BLK);
++	if (r != (mlast - mfirst + 1) * RC_BLK) {
++		if (r >= 0)
++			errno = EIO;
++		/* the cache now claims clean data the drive may lack */
++		for (no = mfirst; no <= mlast; no++) {
++			struct rc_blk *b = rc_find(p, no);
++
++			if (b)
++				rc_set_dirty(p, b);
++		}
++		return -1;
++	}
++	return count;
++}
++
++static void *rc_flusher(void *arg)
++{
++	struct unix_io_priv *p = arg;
++	struct timespec ts;
++
++	pthread_mutex_lock(&p->lock);
++	while (!p->stop) {
++		clock_gettime(CLOCK_REALTIME, &ts);
++		ts.tv_sec += 1;
++		pthread_cond_timedwait(&p->cond, &p->lock, &ts);
++		if (p->ndirty && time(NULL) - p->dirty_since >= RC_FLUSH_SEC
++				&& rc_flush(p))
++			ntfs_log_perror("Delayed write to device failed");
++	}
++	pthread_mutex_unlock(&p->lock);
++	return NULL;
++}
++
++/*
++ * ntfs-3g forks into the background after the device is opened, and a
++ * forked child keeps only the thread that called fork(). So the flusher is
++ * started lazily on the first write in the process that does the writing,
++ * and fork handlers keep the lock consistent and mark the thread as gone in
++ * the child (one cached device per process).
++ */
++static struct unix_io_priv *rc_active;
++static int rc_atfork_done;
++
++static void rc_fork_prepare(void)
++{
++	if (rc_active && rc_active->have_lock)
++		pthread_mutex_lock(&rc_active->lock);
++}
++
++static void rc_fork_parent(void)
++{
++	if (rc_active && rc_active->have_lock)
++		pthread_mutex_unlock(&rc_active->lock);
++}
++
++static void rc_fork_child(void)
++{
++	if (rc_active && rc_active->have_lock) {
++		rc_active->have_thread = 0;
++		pthread_cond_init(&rc_active->cond, NULL);
++		pthread_mutex_unlock(&rc_active->lock);
++	}
++}
++
++/* Called with the lock held, before a cached write. */
++static void rc_ensure_thread(struct unix_io_priv *p)
++{
++	if (p->want_thread && !p->have_thread && !p->stop
++			&& !pthread_create(&p->flusher, NULL, rc_flusher, p))
++		p->have_thread = 1;
++}
++
++static void rc_setup(struct unix_io_priv *p, int rw)
++{
++	u32 bs = 0;
++	u64 nblk = 0;
++
++	if (ioctl(p->fd, DKIOCGETBLOCKSIZE, &bs) || bs < 512 || bs > 65536
++			|| (bs & (bs - 1)))
++		bs = 4096;
++	p->bsize = bs;
++	if (bs <= RC_BLK && !ioctl(p->fd, DKIOCGETBLOCKCOUNT, &nblk))
++		p->nblocks = (s64)(nblk * bs / RC_BLK);
++	pthread_mutex_init(&p->lock, NULL);
++	pthread_cond_init(&p->cond, NULL);
++	p->have_lock = 1;
++	p->want_thread = rw;
++	rc_active = p;
++	if (!rc_atfork_done && !pthread_atfork(rc_fork_prepare,
++			rc_fork_parent, rc_fork_child))
++		rc_atfork_done = 1;
++	if (getenv("NTFSMANAGER_RAWIO_DEBUG"))
++		ntfs_log_info("raw device: block %u, cacheable %lld blocks\n",
++				bs, (long long)p->nblocks);
++}
++
++/* Stop the flusher and write back everything. */
++static int rc_shutdown(struct unix_io_priv *p)
++{
++	int ret;
++
++	if (!p->have_lock)
++		return 0;
++	pthread_mutex_lock(&p->lock);
++	p->stop = 1;
++	pthread_cond_signal(&p->cond);
++	pthread_mutex_unlock(&p->lock);
++	if (p->have_thread)
++		pthread_join(p->flusher, NULL);
++	p->have_thread = 0;
++	ret = rc_drop_all(p);
++	pthread_mutex_destroy(&p->lock);
++	pthread_cond_destroy(&p->cond);
++	p->have_lock = 0;
++	if (rc_active == p)
++		rc_active = NULL;
++	return ret;
++}
++
++static s64 dev_pread(struct unix_io_priv *p, void *buf, s64 count, s64 off)
++{
++	s64 r;
++
++	if (!p->bsize)
++		return pread(p->fd, buf, count, off);
++	pthread_mutex_lock(&p->lock);
++	r = rc_pread(p, buf, count, off);
++	pthread_mutex_unlock(&p->lock);
++	return r;
++}
++
++static s64 dev_pwrite(struct unix_io_priv *p, const void *buf, s64 count,
++		s64 off)
++{
++	s64 r;
++
++	if (!p->bsize)
++		return pwrite(p->fd, buf, count, off);
++	pthread_mutex_lock(&p->lock);
++	rc_ensure_thread(p);
++	r = rc_pwrite(p, buf, count, off);
++	pthread_mutex_unlock(&p->lock);
++	return r;
++}
+ 
++static int dev_flush(struct unix_io_priv *p)
++{
++	int r;
++
++	if (!p->bsize)
++		return 0;
++	pthread_mutex_lock(&p->lock);
++	r = rc_flush(p);
++	pthread_mutex_unlock(&p->lock);
++	return r;
++}
++#else
++struct unix_io_priv { int fd; u32 bsize; s64 pos; };
++#define DEV_PRIV(dev)	((struct unix_io_priv *)dev->d_private)
++#define dev_pread(p, b, c, o)	pread((p)->fd, b, c, o)
++#define dev_pwrite(p, b, c, o)	pwrite((p)->fd, b, c, o)
++#define dev_flush(p)		0
++#define rc_shutdown(p)		0
++#endif
++
+ /* Define to nothing if not present on this system. */
+ #ifndef O_EXCL
+ #	define O_EXCL 0
+@@ -131,7 +758,7 @@
+ 	if (S_ISBLK(sbuf.st_mode))
+ 		NDevSetBlock(dev);
+ 	
+-	dev->d_private = ntfs_malloc(sizeof(int));
++	dev->d_private = ntfs_calloc(sizeof(struct unix_io_priv));
+ 	if (!dev->d_private)
+ 		return -1;
+ 	/*
+@@ -183,6 +810,10 @@
+ 		goto err_out;
+ 	}
+ 	
++#if defined(__APPLE__) || defined(__DARWIN__)
++	if (S_ISCHR(sbuf.st_mode))
++		rc_setup(DEV_PRIV(dev), !NDevReadOnly(dev));
++#endif
+ 	NDevSetOpen(dev);
+ 	return 0;
+ err_out:
+@@ -209,6 +840,9 @@
+ 		ntfs_log_perror("Device %s is not open", dev->d_name);
+ 		return -1;
+ 	}
++	if (rc_shutdown(DEV_PRIV(dev)))
++		ntfs_log_perror("Failed to write back cached data to %s",
++				dev->d_name);
+ 	if (NDevDirty(dev))
+ 		if (ntfs_fsync(DEV_FD(dev))) {
+ 			ntfs_log_perror("Failed to fsync device %s", dev->d_name);
+@@ -244,7 +878,25 @@
+ static s64 ntfs_device_unix_io_seek(struct ntfs_device *dev, s64 offset,
+ 		int whence)
+ {
+-	return lseek(DEV_FD(dev), offset, whence);
++	struct unix_io_priv *p = DEV_PRIV(dev);
++	s64 r;
++
++	if (!p->bsize)
++		return lseek(DEV_FD(dev), offset, whence);
++	if (whence == SEEK_SET)
++		r = offset;
++	else if (whence == SEEK_CUR)
++		r = p->pos + offset;
++	else {
++		r = lseek(DEV_FD(dev), offset, whence);
++		if (r < 0)
++			return -1;
++	}
++	if (r < 0) {
++		errno = EINVAL;
++		return -1;
++	}
++	return p->pos = r;
+ }
+ 
+ /**
+@@ -260,7 +912,15 @@
+ static s64 ntfs_device_unix_io_read(struct ntfs_device *dev, void *buf,
+ 		s64 count)
+ {
+-	return read(DEV_FD(dev), buf, count);
++	struct unix_io_priv *p = DEV_PRIV(dev);
++	s64 r;
++
++	if (!p->bsize)
++		return read(DEV_FD(dev), buf, count);
++	r = dev_pread(p, buf, count, p->pos);
++	if (r > 0)
++		p->pos += r;
++	return r;
+ }
+ 
+ /**
+@@ -281,7 +941,17 @@
+ 		return -1;
+ 	}
+ 	NDevSetDirty(dev);
+-	return write(DEV_FD(dev), buf, count);
++	{
++		struct unix_io_priv *p = DEV_PRIV(dev);
++		s64 r;
++
++		if (!p->bsize)
++			return write(DEV_FD(dev), buf, count);
++		r = dev_pwrite(p, buf, count, p->pos);
++		if (r > 0)
++			p->pos += r;
++		return r;
++	}
+ }
+ 
+ /**
+@@ -298,7 +968,7 @@
+ static s64 ntfs_device_unix_io_pread(struct ntfs_device *dev, void *buf,
+ 		s64 count, s64 offset)
+ {
+-	return pread(DEV_FD(dev), buf, count, offset);
++	return dev_pread(DEV_PRIV(dev), buf, count, offset);
+ }
+ 
+ /**
+@@ -320,7 +990,7 @@
+ 		return -1;
+ 	}
+ 	NDevSetDirty(dev);
+-	return pwrite(DEV_FD(dev), buf, count, offset);
++	return dev_pwrite(DEV_PRIV(dev), buf, count, offset);
+ }
+ 
+ /**
+@@ -336,7 +1006,9 @@
+ 	int res = 0;
+ 	
+ 	if (!NDevReadOnly(dev)) {
+-		res = ntfs_fsync(DEV_FD(dev));
++		res = dev_flush(DEV_PRIV(dev));
++		if (!res)
++			res = ntfs_fsync(DEV_FD(dev));
+ 		if (res)
+ 			ntfs_log_perror("Failed to sync device %s", dev->d_name);
+ 		else
+--- src/ntfs-3g_common.c.orig	2026-11-22 15:04:31
++++ src/ntfs-3g_common.c	2026-11-22 15:04:31
+@@ -622,8 +622,31 @@
+ 	
+ 	if (ntfs_strappend(&ret, "fsname="))
+ 		goto err_exit;
+-	if (ntfs_strappend_escaped(&ret, popts->device)) {
+-		goto err_exit;
++	{
++		const char *fsn = popts->device;
++		char *alt = NULL;
++		int r;
++
++#if defined(__APPLE__) || defined(__DARWIN__)
++		/*
++		 * NTFS Manager patch: when mounted through the raw device
++		 * (/dev/rdiskN), report the block device (/dev/diskN) as the
++		 * mount source, so Finder, DiskArbitration, diskutil and other
++		 * tools recognise the volume as mounted.
++		 */
++		if (!strncmp(fsn, "/dev/rdisk", 10)) {
++			alt = malloc(strlen(fsn));
++			if (alt) {
++				strcpy(alt, "/dev/");
++				strcat(alt, fsn + 6);
++				fsn = alt;
++			}
++		}
++#endif
++		r = ntfs_strappend_escaped(&ret, fsn);
++		free(alt);
++		if (r)
++			goto err_exit;
+ 	}
+ 	if (permissions && !acl)
+ 		ctx->secure_flags |= (1 << SECURITY_DEFAULT);

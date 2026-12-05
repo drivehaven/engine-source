@@ -1,0 +1,180 @@
+--- libntfs-3g/unix_io.c.base	2026-11-22 17:22:02
++++ libntfs-3g/unix_io.c	2026-11-22 20:28:55
+@@ -87,6 +87,58 @@
+  *  - everything is serialised by one mutex, so the cache and the direct
+  *    path always agree.
+  */
++
++/* ---- optional I/O statistics (NTFSMANAGER_RAWIO_STATS=<file>) ---- */
++#include <stdio.h>
++static struct { long n; long long bytes; double sec; } st_rd, st_wr, st_sync;
++static long st_hist_rd[8], st_hist_wr[8];	/* <4K,4K,8-16K,..,>=1M */
++static double st_now(void)
++{
++	struct timespec t;
++	clock_gettime(CLOCK_MONOTONIC, &t);
++	return t.tv_sec + t.tv_nsec / 1e9;
++}
++static int st_bucket(size_t c)
++{
++	int b = 0;
++	if (c < 4096) return 0;
++	for (c /= 4096; c > 1 && b < 6; c >>= 2) b++;
++	return b + 1;
++}
++static ssize_t st_pread(int fd, void *b, size_t c, off_t o)
++{
++	double t = st_now(); ssize_t r = (pread)(fd, b, c, o);
++	st_rd.n++; st_rd.bytes += c; st_rd.sec += st_now() - t;
++	st_hist_rd[st_bucket(c)]++;
++	return r;
++}
++static ssize_t st_pwrite(int fd, const void *b, size_t c, off_t o)
++{
++	double t = st_now(); ssize_t r = (pwrite)(fd, b, c, o);
++	st_wr.n++; st_wr.bytes += c; st_wr.sec += st_now() - t;
++	st_hist_wr[st_bucket(c)]++;
++	return r;
++}
++static void st_dump(void)
++{
++	const char *f = getenv("NTFSMANAGER_RAWIO_STATS");
++	FILE *o;
++	int i;
++	if (!f || !(o = fopen(f, "a")))
++		return;
++	fprintf(o, "reads  %ld  %.1f MB  %.3f s\nwrites %ld  %.1f MB  %.3f s\nsyncs  %ld  %.3f s\n",
++		st_rd.n, st_rd.bytes / 1e6, st_rd.sec, st_wr.n, st_wr.bytes / 1e6,
++		st_wr.sec, st_sync.n, st_sync.sec);
++	fprintf(o, "size buckets  <4K 4K 8-16K 32-64K 128-256K 512K-1M 2-4M >4M\n  reads ");
++	for (i = 0; i < 8; i++) fprintf(o, " %ld", st_hist_rd[i]);
++	fprintf(o, "\n  writes");
++	for (i = 0; i < 8; i++) fprintf(o, " %ld", st_hist_wr[i]);
++	fprintf(o, "\n---\n");
++	fclose(o);
++}
++#define pread(fd, b, c, o)	st_pread(fd, b, c, o)
++#define pwrite(fd, b, c, o)	st_pwrite(fd, b, c, o)
++
+ #define RC_BLK		4096
+ #define RC_DIRECT_MIN	(64 * 1024)
+ #define RC_MAX_BLOCKS	16384		/* 64 MiB of cache */
+@@ -94,6 +146,10 @@
+ #define RC_RUN_MAX	(1024 * 1024)	/* largest merged write-back */
+ #define RC_HASH_BITS	15
+ #define RC_FLUSH_SEC	1
++#define RC_RA_BLKS_DEF	16		/* read-ahead on a cache miss: 64 KiB */
++#define RC_WDIRECT_DEF	(64 * 1024)	/* writes below 64 KiB are buffered (larger: direct) */
++static long rc_ra_blks = RC_RA_BLKS_DEF;	/* NTFSMANAGER_RA_KB */
++static s64 rc_wdirect = RC_WDIRECT_DEF;		/* NTFSMANAGER_WDIRECT_KB */
+ 
+ struct rc_blk {
+ 	s64 no;
+@@ -418,6 +474,29 @@
+ 		no = end;
+ 	}
+ 	return 0;
++}
++
++/*
++ * Like rc_fill, but on a miss also reads ahead (default 64 KiB, chosen by a
++ * real-drive sweep: 32/64/256 KiB on a 75%-full USB hard drive; 256 KiB
++ * slowed folder listing badly when metadata was scattered).
++ */
++static int rc_fill_ra(struct unix_io_priv *p, s64 first, s64 last)
++{
++	s64 no, ra;
++
++	for (no = first; no <= last; no++)
++		if (!rc_find(p, no))
++			break;
++	if (no > last)
++		return 0;		/* all cached */
++	ra = last + rc_ra_blks;
++	if (ra >= p->nblocks)
++		ra = p->nblocks - 1;
++	for (no = last + 1; no <= ra; no++)
++		if (rc_find(p, no))
++			break;
++	return rc_fill(p, first, no - 1);
+ }
+ 
+ static s64 rc_pread(struct unix_io_priv *p, char *buf, s64 count, s64 off)
+@@ -447,7 +526,7 @@
+ 		}
+ 		return r;
+ 	}
+-	if (rc_fill(p, first, last))
++	if (rc_fill_ra(p, first, last))
+ 		return -1;
+ 	for (no = first; no <= last; no++) {
+ 		struct rc_blk *b = rc_find(p, no);
+@@ -474,7 +553,7 @@
+ 		if (!b) {
+ 			if (bs == 0 && be == RC_BLK)
+ 				b = rc_insert(p, no);	/* fully overwritten */
+-			else if (!rc_fill(p, no, no))
++			else if (!rc_fill_ra(p, no, no))
+ 				b = rc_find(p, no);
+ 			if (!b)
+ 				return -1;
+@@ -503,7 +582,7 @@
+ 			return -1;
+ 		return raw_pwrite(p, buf, count, off);
+ 	}
+-	if (count < RC_DIRECT_MIN)
++	if (count < rc_wdirect)
+ 		return rc_write_cached(p, buf, count, off);
+ 
+ 	/* large: partial edge blocks via the cache, the rest direct */
+@@ -609,6 +688,17 @@
+ 			|| (bs & (bs - 1)))
+ 		bs = 4096;
+ 	p->bsize = bs;
++	{
++		const char *e;
++		long v;
++
++		if ((e = getenv("NTFSMANAGER_RA_KB")) && (v = atol(e)) >= 0
++				&& v <= 4096)
++			rc_ra_blks = v * 1024 / RC_BLK;
++		if ((e = getenv("NTFSMANAGER_WDIRECT_KB")) && (v = atol(e)) >= 4
++				&& v <= 65536)
++			rc_wdirect = (s64)v * 1024;
++	}
+ 	if (bs <= RC_BLK && !ioctl(p->fd, DKIOCGETBLOCKCOUNT, &nblk))
+ 		p->nblocks = (s64)(nblk * bs / RC_BLK);
+ 	pthread_mutex_init(&p->lock, NULL);
+@@ -639,6 +729,7 @@
+ 		pthread_join(p->flusher, NULL);
+ 	p->have_thread = 0;
+ 	ret = rc_drop_all(p);
++	st_dump();
+ 	pthread_mutex_destroy(&p->lock);
+ 	pthread_cond_destroy(&p->cond);
+ 	p->have_lock = 0;
+@@ -1006,9 +1097,22 @@
+ 	int res = 0;
+ 	
+ 	if (!NDevReadOnly(dev)) {
+-		res = dev_flush(DEV_PRIV(dev));
+-		if (!res)
++		double st_t = st_now();
++		/*
++		 * NTFSMANAGER_FSYNC: full (default) = write back the cache and flush the
++		 * drive's own cache (F_FULLFSYNC); light = write back only; none = leave
++		 * it to the 1 s background flush. NFS-based FUSE layers turn every file
++		 * close into an fsync, which makes "full" very slow for small files.
++		 */
++		static int mode = -1;
++		if (mode < 0) {
++			const char *e = getenv("NTFSMANAGER_FSYNC");
++			mode = !e ? 0 : !strcmp(e, "light") ? 1 : !strcmp(e, "none") ? 2 : 0;
++		}
++		res = mode == 2 ? 0 : dev_flush(DEV_PRIV(dev));
++		if (!res && mode == 0)
+ 			res = ntfs_fsync(DEV_FD(dev));
++		st_sync.n++; st_sync.sec += st_now() - st_t;
+ 		if (res)
+ 			ntfs_log_perror("Failed to sync device %s", dev->d_name);
+ 		else

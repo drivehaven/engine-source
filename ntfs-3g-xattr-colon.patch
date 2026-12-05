@@ -1,0 +1,75 @@
+--- src/ntfs-3g.c.orig	2026-11-22 18:39:32
++++ src/ntfs-3g.c	2026-11-22 23:05:11
+@@ -3141,6 +3141,19 @@
+ 	default :
+ 		len = -1;
+ 	}
++	/*
++	 * NTFS forbids ':' in stream names (it separates file and stream), but
++	 * macOS uses it in xattr names such as com.apple.metadata:_kMDItemUserTags.
++	 * Store it as U+F022, the private-use character Windows Services for
++	 * Macintosh and Samba use for the same purpose; listxattr maps it back.
++	 */
++	if (len > 0 && *lename) {
++		int i;
++
++		for (i = 0; i < len; i++)
++			if ((*lename)[i] == const_cpu_to_le16(':'))
++				(*lename)[i] = const_cpu_to_le16(0xF022);
++	}
+ 	return (len);
+ }
+ 
+@@ -4264,6 +4277,27 @@
+ 		    || (fuse_opt_add_arg(&args, buf) == -1))
+ 			goto err;
+ 	} else {
++		/*
++		 * NTFSMANAGER_ATTR_TIMEOUT=<seconds>: let the kernel cache file
++		 * attributes and name lookups. ntfs-3g uses 0 s on read/write mounts,
++		 * so macOS asks for every file's attributes again and again (~76
++		 * GETATTR per small file copied). The volume has a single writer and
++		 * every change passes through the kernel, which invalidates its own
++		 * cache entries when it makes them.
++		 */
++		const char *at = getenv("NTFSMANAGER_ATTR_TIMEOUT");
++
++		if (!at)
++			at = "1";	/* default: 1 s; set 0 to restore ntfs-3g's own behaviour */
++		if (*at && strspn(at, "0123456789.") == strlen(at)
++				&& strlen(at) < 12) {
++			char buf[128];
++
++			snprintf(buf, sizeof(buf), "-ouse_ino,kernel_cache"
++				",attr_timeout=%s,entry_timeout=%s", at, at);
++			if (fuse_opt_add_arg(&args, buf) == -1)
++				goto err;
++		} else
+ #if !CACHEING
+ 		if (fuse_opt_add_arg(&args, "-ouse_ino,kernel_cache"
+ 				",attr_timeout=0") == -1)
+--- src/ntfs-3g_common.c.orig	2026-11-22 18:39:32
++++ src/ntfs-3g_common.c	2026-11-22 18:39:32
+@@ -787,10 +787,18 @@
+ 
+ 		if (!actx->attr->name_length)
+ 			continue;
+-		tmp_name_len = ntfs_ucstombs(
+-			(ntfschar *)((u8*)actx->attr +
+-				le16_to_cpu(actx->attr->name_offset)),
+-			actx->attr->name_length, &tmp_name, 0);
++		{
++			/* map U+F022 back to ':' (see fix_xattr_prefix) */
++			int k, nl = actx->attr->name_length;
++			ntfschar mapped[256];
++			const ntfschar *src = (ntfschar *)((u8*)actx->attr +
++				le16_to_cpu(actx->attr->name_offset));
++
++			for (k = 0; k < nl && k < 256; k++)
++				mapped[k] = (src[k] == const_cpu_to_le16(0xF022))
++					? const_cpu_to_le16(':') : src[k];
++			tmp_name_len = ntfs_ucstombs(mapped, nl, &tmp_name, 0);
++		}
+ 		if (tmp_name_len < 0) {
+ 			ret = -errno;
+ 			goto exit;
