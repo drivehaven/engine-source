@@ -4,7 +4,7 @@ DriveHaven reads and writes NTFS drives with a modified copy of **ntfs-3g 2026.9
 
 **Where to get it:** https://github.com/drivehaven/engine-source
 
-For at least three years after we last distribute this version, AgentPrime Ltd offers any third party a complete machine-readable copy of the corresponding source code, for no more than our cost of physically supplying it. This offer does not depend on the web address above still working. To ask, write to contact@agentprime.co.uk with the version number shown in DriveHaven > About [REGISTERED OFFICE ADDRESS for postal requests: see the note in the launch checklist].
+For at least three years after we last distribute this version, AgentPrime Ltd offers any third party a complete machine-readable copy of the corresponding source code, for no more than our cost of physically supplying it. This offer does not depend on the web address above still working. To ask, write to contact@agentprime.co.uk with the version number shown in DriveHaven > About or by post to AgentPrime Ltd, 128 City Road, London, EC1V 2NX.
 
 ## What we changed (so you can see it without comparing files)
 All changes are on the Mac side of the program. Each changed file carries a notice saying that it was changed, by whom and when. The on-disk NTFS format is unchanged; the only difference in what is written is how Mac label names are stored (item 2).
