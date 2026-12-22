@@ -1,5 +1,7 @@
 # DriveHaven NTFS engine: source
 
+**Looking for the app?** DriveHaven is a small Mac menu bar app that lets a Mac read and write Windows (NTFS) drives, ejects drives cleanly and checks drives and cards. NTFS read and write is free. No telemetry, no subscription. Download, install guide and the "NTFS on a Mac" guides: **https://drivehaven.github.io/**. It needs the free [macFUSE](https://macfuse.github.io) component, and is not yet signed with an Apple developer certificate, so macOS warns the first time you open it.
+
 This repository holds the source of the NTFS engine that ships inside [DriveHaven](https://github.com/drivehaven), a Mac menu bar utility for drives. The engine is a modified build of **ntfs-3g 2026.9.28** (Tuxera Inc. and contributors), licensed under the **GNU GPL version 2** (library parts under the **LGPL version 2.1**).
 
 This is the source we are required to publish, and it is what the shipped engine is built from. It is **not** the DriveHaven app itself.
